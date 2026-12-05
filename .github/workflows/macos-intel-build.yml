@@ -47,11 +47,11 @@ jobs:
           done
           echo "::warning::no player-cipher registry reachable, shipping the empty table; clients will fetch it at runtime"
 
-      - name: Download IINA x86_64 dylibs (macOS 12 compatible)
+      - name: Download IINA 1.4.0 x86_64 dylibs (macOS 10.15+/12 compatible, no libhvf)
         run: |
           set -euo pipefail
           uname -m
-          BASE_URL="https://iina.io/dylibs/latest/x86_64"
+          BASE_URL="https://iina.io/dylibs/1.4.0/x86_64"
           LIB_DIR="$PWD/deps/iina-libs"
           mkdir -p "$LIB_DIR"
           curl -fsSL "$BASE_URL/filelist.txt" | tr -d '\r' | sed '/^[[:space:]]*$/d' > "$LIB_DIR/filelist.txt"
@@ -177,14 +177,38 @@ jobs:
 
           app_dir = sys.argv[1]
           MH_MAGIC_64 = 0xFEEDFACF
-          FAT_MAGIC = 0xCAFEBABE
-          FAT_CIGAM = 0xBEBAFECA
+          FAT_MAGIC_BE = 0xCAFEBABE
           LC_VERSION_MIN_MACOSX = 0x24
           LC_BUILD_VERSION = 0x32
+          CPU_TYPE_X86_64 = 0x01000007
           MAX_MINOS = (12 << 16)  # 12.0.0
 
           def fmt_ver(v):
               return f"{(v >> 16) & 0xffff}.{(v >> 8) & 0xff}.{v & 0xff}"
+
+          def check_thin_x86_64(data, base_off, rel):
+              magic, cputype, _, _, ncmds, _, _, _ = struct.unpack_from("<IIIIIIII", data, base_off)
+              if magic != MH_MAGIC_64:
+                  return f"{rel}: slice magic={hex(magic)} != MH_MAGIC_64"
+              if cputype != CPU_TYPE_X86_64:
+                  return f"{rel}: cputype={hex(cputype)} != x86_64"
+              offset = base_off + 32
+              found_minos = None
+              for _ in range(ncmds):
+                  cmd, cmdsize = struct.unpack_from("<II", data, offset)
+                  if cmd == LC_BUILD_VERSION:
+                      platform, minos, _, _ = struct.unpack_from("<IIII", data, offset + 8)
+                      if platform == 1:
+                          found_minos = minos
+                  elif cmd == LC_VERSION_MIN_MACOSX:
+                      minos, _ = struct.unpack_from("<II", data, offset + 8)
+                      found_minos = minos
+                  offset += cmdsize
+              if found_minos is None:
+                  return f"{rel}: missing minos load command"
+              if found_minos > MAX_MINOS:
+                  return f"{rel}: minos={fmt_ver(found_minos)} > 12.0.0"
+              return None
 
           failures = []
           checked = 0
@@ -197,34 +221,26 @@ jobs:
                       head = f.read(32)
                   if len(head) < 32:
                       continue
-                  magic = struct.unpack_from("<I", head, 0)[0]
-                  if magic in (FAT_MAGIC, FAT_CIGAM):
-                      failures.append(f"{os.path.relpath(path, app_dir)}: unexpected universal/fat Mach-O")
-                      continue
-                  if magic != MH_MAGIC_64:
+                  magic_le = struct.unpack_from("<I", head, 0)[0]
+                  magic_be = struct.unpack_from(">I", head, 0)[0]
+                  if magic_le != MH_MAGIC_64 and magic_be != FAT_MAGIC_BE:
                       continue
                   checked += 1
+                  rel = os.path.relpath(path, app_dir)
                   with open(path, "rb") as f:
                       data = f.read()
-                  _, cputype, _, _, ncmds, _, _, _ = struct.unpack_from("<IIIIIIII", data, 0)
-                  if cputype != 0x01000007:
-                      failures.append(f"{os.path.relpath(path, app_dir)}: cputype={hex(cputype)} != x86_64")
-                  offset = 32
-                  found_minos = None
-                  for _ in range(ncmds):
-                      cmd, cmdsize = struct.unpack_from("<II", data, offset)
-                      if cmd == LC_BUILD_VERSION:
-                          platform, minos, _, _ = struct.unpack_from("<IIII", data, offset + 8)
-                          if platform == 1:
-                              found_minos = minos
-                      elif cmd == LC_VERSION_MIN_MACOSX:
-                          minos, _ = struct.unpack_from("<II", data, offset + 8)
-                          found_minos = minos
-                      offset += cmdsize
-                  if found_minos is None:
-                      failures.append(f"{os.path.relpath(path, app_dir)}: missing minos load command")
-                  elif found_minos > MAX_MINOS:
-                      failures.append(f"{os.path.relpath(path, app_dir)}: minos={fmt_ver(found_minos)} > 12.0.0")
+                  if magic_be == FAT_MAGIC_BE:
+                      _, nfat = struct.unpack_from(">II", data, 0)
+                      slices = [struct.unpack_from(">IIIII", data, 8 + i * 20) for i in range(nfat)]
+                      x86_slices = [s for s in slices if s[0] == CPU_TYPE_X86_64]
+                      if not x86_slices:
+                          failures.append(f"{rel}: fat binary has no x86_64 slice")
+                          continue
+                      err = check_thin_x86_64(data, x86_slices[0][2], rel)
+                  else:
+                      err = check_thin_x86_64(data, 0, rel)
+                  if err:
+                      failures.append(err)
 
           print(f"Inspected {checked} Mach-O binaries/dylibs for minos <= 12.0.0")
           if failures:
@@ -259,6 +275,19 @@ jobs:
             exit 1
           fi
           echo "no Homebrew/local absolute links remain"
+
+          echo "--- Checking no forbidden macOS 13+ system libraries (e.g. libhvf.dylib) ---"
+          HVF_LEAKS="$(find "$APP" -type f -print0 | while IFS= read -r -d '' f; do
+            otool -L "$f" 2>/dev/null | tail -n +2 \
+              | grep -E 'libhvf\.dylib' \
+              | sed "s|^|${f#$APP/} <- |" || true
+          done)"
+          if [ -n "$HVF_LEAKS" ]; then
+            echo "::error::the bundle links forbidden /usr/lib/libhvf.dylib (missing on macOS 12):"
+            echo "$HVF_LEAKS"
+            exit 1
+          fi
+          echo "no libhvf.dylib dependency detected"
 
           echo "--- Checking all @executable_path / @loader_path / @rpath dylibs exist ---"
           MISSING=""
@@ -339,7 +368,7 @@ jobs:
             "" \
             "**相容性與驗證項目：**" \
             "- Target: \`x86_64\` (macOS 12.0 Monterey 及以上 Intel Mac)" \
-            "- \`LSMinimumSystemVersion\`: \`12.0\`，且已驗證 bundle 內所有 Mach-O 執行檔與 IINA \`libmpv\` dylib 的 \`minos <= 12.0.0\`" \
+            "- \`LSMinimumSystemVersion\`: \`12.0\`，改用 IINA 1.4.0 x86_64 dylibs（macOS 10.15/11.1 SDK、\`minos <= 10.15\`，不含 \`/usr/lib/libhvf.dylib\`）" \
             "" \
             "**安裝與首次開啟說明：**" \
             "- 本建置採 ad-hoc 簽章（未經 Apple Developer ID 公證）。" \
