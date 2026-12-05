@@ -92,6 +92,7 @@ jobs:
         run: |
           set -euo pipefail
           (cd ui && pnpm build)
+          node scripts/safari15-css-fallback.mjs ui/build
           tauri build --bundles app --config \
             '{"build":{"beforeBuildCommand":""},"bundle":{"createUpdaterArtifacts":false,"macOS":{"minimumSystemVersion":"12.0"}}}'
           [ -d "target/release/bundle/macos/limusic.app" ] \
@@ -369,6 +370,7 @@ jobs:
             "**相容性與驗證項目：**" \
             "- Target: \`x86_64\` (macOS 12.0 Monterey 及以上 Intel Mac)" \
             "- \`LSMinimumSystemVersion\`: \`12.0\`，改用 IINA 1.4.0 x86_64 dylibs（macOS 10.15/11.1 SDK、\`minos <= 10.15\`，不含 \`/usr/lib/libhvf.dylib\`）" \
+            "- 內建編譯期 macOS 12 WKWebView（Safari 15.6）CSS 降級層：自動將 \`color-mix()\`、\`oklch(... var(--hue))\`、\`oklab()\` 與 \`in oklab\` 漸層補齊為標準 sRGB \`rgb()/rgba()\`（透過 \`@supports not (color:color-mix(in lab, red, red))\` 隔離，不影響 macOS 13.3+）" \
             "" \
             "**安裝與首次開啟說明：**" \
             "- 本建置採 ad-hoc 簽章（未經 Apple Developer ID 公證）。" \
