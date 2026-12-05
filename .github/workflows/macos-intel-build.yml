@@ -1,4 +1,4 @@
-name: macOS Intel (x86_64) DMG Build
+name: macOS 12+ Intel (x86_64) DMG Build
 
 on:
   push:
@@ -16,6 +16,8 @@ jobs:
   build:
     runs-on: macos-15-intel
     timeout-minutes: 45
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -27,7 +29,7 @@ jobs:
           VERSION="$(jq -r .version src-tauri/tauri.conf.json)"
           [ -n "$VERSION" ] && [ "$VERSION" != "null" ] || { echo "::error::failed to read version from src-tauri/tauri.conf.json"; exit 1; }
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "Building Limusic $VERSION for macOS Intel (x86_64)"
+          echo "Building Limusic $VERSION for macOS 12+ Intel (x86_64)"
 
       - name: Bake in the player-cipher registry
         run: |
@@ -45,25 +47,23 @@ jobs:
           done
           echo "::warning::no player-cipher registry reachable, shipping the empty table; clients will fetch it at runtime"
 
-      - name: Install libmpv + dylibbundler
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_CLEANUP: "1"
-          HOMEBREW_NO_ENV_HINTS: "1"
+      - name: Download IINA x86_64 dylibs (macOS 12 compatible)
         run: |
           set -euo pipefail
           uname -m
-          brew install mpv dylibbundler
-          PREFIX="$(brew --prefix)"
-          if [ ! -f "$PREFIX/lib/libmpv.2.dylib" ]; then
-            echo "::error::brew's mpv did not install libmpv.2.dylib into $PREFIX/lib"
-            ls "$PREFIX/lib" | grep -i mpv || true
-            exit 1
-          fi
-          echo "LIBRARY_PATH=$PREFIX/lib" >> "$GITHUB_ENV"
-          echo "BREW_PREFIX=$PREFIX" >> "$GITHUB_ENV"
-          echo "BREW_PREFIX=$PREFIX"
-          echo "libmpv: $(cd "$PREFIX/lib" && ls -l libmpv*.dylib | head -3)"
+          BASE_URL="https://iina.io/dylibs/latest/x86_64"
+          LIB_DIR="$PWD/deps/iina-libs"
+          mkdir -p "$LIB_DIR"
+          curl -fsSL "$BASE_URL/filelist.txt" | tr -d '\r' | sed '/^[[:space:]]*$/d' > "$LIB_DIR/filelist.txt"
+          COUNT="$(wc -l < "$LIB_DIR/filelist.txt" | tr -d ' ')"
+          [ "$COUNT" -gt 0 ] || { echo "::error::empty filelist.txt from $BASE_URL"; exit 1; }
+          echo "Downloading $COUNT x86_64 dylibs from $BASE_URL ..."
+          xargs -n 1 -P 8 -I {} sh -c 'curl -fsSL "'"$BASE_URL"'/{}" -o "'"$LIB_DIR"'/{}" && [ -s "'"$LIB_DIR"'/{}" ]' < "$LIB_DIR/filelist.txt"
+          [ -s "$LIB_DIR/libmpv.2.dylib" ] || { echo "::error::missing libmpv.2.dylib"; exit 1; }
+          ln -sf libmpv.2.dylib "$LIB_DIR/libmpv.dylib"
+          echo "LIBRARY_PATH=$LIB_DIR" >> "$GITHUB_ENV"
+          echo "IINA_LIB_DIR=$LIB_DIR" >> "$GITHUB_ENV"
+          ls -lh "$LIB_DIR/libmpv.2.dylib" "$LIB_DIR/libmpv.dylib"
 
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
@@ -88,28 +88,33 @@ jobs:
       - name: Tauri CLI
         run: npm install -g "@tauri-apps/cli@2.11.5"
 
-      - name: Build the app bundle
+      - name: Build the app bundle (minimumSystemVersion 12.0)
         run: |
           set -euo pipefail
           (cd ui && pnpm build)
           tauri build --bundles app --config \
-            '{"build":{"beforeBuildCommand":""},"bundle":{"createUpdaterArtifacts":false}}'
+            '{"build":{"beforeBuildCommand":""},"bundle":{"createUpdaterArtifacts":false,"macOS":{"minimumSystemVersion":"12.0"}}}'
           [ -d "target/release/bundle/macos/limusic.app" ] \
             || { echo "::error::no .app at target/release/bundle/macos/limusic.app"; find target/release/bundle -maxdepth 2; exit 1; }
 
-      - name: Bundle libmpv and its dependency graph
-        timeout-minutes: 6
+      - name: Bundle IINA x86_64 dylibs into Contents/Frameworks
         run: |
           set -euo pipefail
           APP=target/release/bundle/macos/limusic.app
           BIN="$APP/Contents/MacOS/$(plutil -extract CFBundleExecutable raw "$APP/Contents/Info.plist")"
           [ -x "$BIN" ] || { echo "::error::no executable at $BIN"; ls -l "$APP/Contents/MacOS"; exit 1; }
           echo "EXECUTABLE=$(basename "$BIN")" >> "$GITHUB_ENV"
-          dylibbundler -cd -of -b \
-            -x "$BIN" \
-            -d "$APP/Contents/Frameworks" \
-            -p "@executable_path/../Frameworks" \
-            -s "$BREW_PREFIX/lib" < /dev/null
+
+          mkdir -p "$APP/Contents/Frameworks"
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            cp -p "$IINA_LIB_DIR/$f" "$APP/Contents/Frameworks/$f"
+          done < "$IINA_LIB_DIR/filelist.txt"
+
+          RPATH="@executable_path/../Frameworks"
+          if ! otool -l "$BIN" | awk '/LC_RPATH/{g=1} g&&/^[[:space:]]*path /{sub(/^[[:space:]]*path /, ""); sub(/ \(offset [0-9]+\)$/, ""); print; g=0}' | grep -Fxq "$RPATH"; then
+            install_name_tool -add_rpath "$RPATH" "$BIN"
+          fi
           echo "bundled $(ls "$APP/Contents/Frameworks" | wc -l | tr -d ' ') libraries"
 
       - name: Drop duplicate LC_RPATH entries
@@ -138,11 +143,16 @@ jobs:
           codesign --force --deep --sign - "$APP"
           codesign --verify --deep --strict --verbose=2 "$APP"
 
-      - name: Verify x86_64 architecture, rpaths, and dylib completeness
+      - name: Verify macOS 12.0 minos, x86_64 architecture, rpaths, and dylib completeness
         run: |
           set -euo pipefail
           APP=target/release/bundle/macos/limusic.app
           BIN="$APP/Contents/MacOS/$EXECUTABLE"
+
+          echo "--- Checking Info.plist LSMinimumSystemVersion ---"
+          MIN_SYS="$(plutil -extract LSMinimumSystemVersion raw "$APP/Contents/Info.plist")"
+          echo "LSMinimumSystemVersion=$MIN_SYS"
+          [ "$MIN_SYS" = "12.0" ] || { echo "::error::expected LSMinimumSystemVersion=12.0, got $MIN_SYS"; exit 1; }
 
           echo "--- Checking x86_64 architecture ---"
           ARCH_FAIL=""
@@ -160,6 +170,68 @@ jobs:
             exit 1
           fi
           echo "verified x86_64 architecture for executable and all bundled dylibs"
+
+          echo "--- Checking Mach-O minos <= 12.0.0 across entire bundle ---"
+          python3 - "$APP" <<'PY'
+          import os, struct, sys
+
+          app_dir = sys.argv[1]
+          MH_MAGIC_64 = 0xFEEDFACF
+          FAT_MAGIC = 0xCAFEBABE
+          FAT_CIGAM = 0xBEBAFECA
+          LC_VERSION_MIN_MACOSX = 0x24
+          LC_BUILD_VERSION = 0x32
+          MAX_MINOS = (12 << 16)  # 12.0.0
+
+          def fmt_ver(v):
+              return f"{(v >> 16) & 0xffff}.{(v >> 8) & 0xff}.{v & 0xff}"
+
+          failures = []
+          checked = 0
+          for root, _, files in os.walk(app_dir):
+              for name in files:
+                  path = os.path.join(root, name)
+                  if os.path.islink(path):
+                      continue
+                  with open(path, "rb") as f:
+                      head = f.read(32)
+                  if len(head) < 32:
+                      continue
+                  magic = struct.unpack_from("<I", head, 0)[0]
+                  if magic in (FAT_MAGIC, FAT_CIGAM):
+                      failures.append(f"{os.path.relpath(path, app_dir)}: unexpected universal/fat Mach-O")
+                      continue
+                  if magic != MH_MAGIC_64:
+                      continue
+                  checked += 1
+                  with open(path, "rb") as f:
+                      data = f.read()
+                  _, cputype, _, _, ncmds, _, _, _ = struct.unpack_from("<IIIIIIII", data, 0)
+                  if cputype != 0x01000007:
+                      failures.append(f"{os.path.relpath(path, app_dir)}: cputype={hex(cputype)} != x86_64")
+                  offset = 32
+                  found_minos = None
+                  for _ in range(ncmds):
+                      cmd, cmdsize = struct.unpack_from("<II", data, offset)
+                      if cmd == LC_BUILD_VERSION:
+                          platform, minos, _, _ = struct.unpack_from("<IIII", data, offset + 8)
+                          if platform == 1:
+                              found_minos = minos
+                      elif cmd == LC_VERSION_MIN_MACOSX:
+                          minos, _ = struct.unpack_from("<II", data, offset + 8)
+                          found_minos = minos
+                      offset += cmdsize
+                  if found_minos is None:
+                      failures.append(f"{os.path.relpath(path, app_dir)}: missing minos load command")
+                  elif found_minos > MAX_MINOS:
+                      failures.append(f"{os.path.relpath(path, app_dir)}: minos={fmt_ver(found_minos)} > 12.0.0")
+
+          print(f"Inspected {checked} Mach-O binaries/dylibs for minos <= 12.0.0")
+          if failures:
+              for line in failures:
+                  print(f"::error::{line}")
+              sys.exit(1)
+          PY
 
           echo "--- Checking no duplicate LC_RPATH ---"
           DUPES="$(find "$APP" -type f -print0 | while IFS= read -r -d '' f; do
@@ -224,7 +296,7 @@ jobs:
         run: |
           set -euo pipefail
           APP=target/release/bundle/macos/limusic.app
-          DMG="target/release/bundle/dmg/limusic_${VERSION}_x64.dmg"
+          DMG="target/release/bundle/dmg/limusic_${VERSION}_x64_macos12.dmg"
           STAGE="$(mktemp -d)/Limusic"
           mkdir -p "$STAGE" "$(dirname "$DMG")"
           ditto "$APP" "$STAGE/limusic.app"
@@ -244,12 +316,14 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "$MNT/limusic.app"
           test -x "$MNT/limusic.app/Contents/MacOS/$EXECUTABLE"
           lipo -archs "$MNT/limusic.app/Contents/MacOS/$EXECUTABLE" | grep -qw x86_64
-          echo "mounted DMG verified successfully"
+          MIN_SYS="$(plutil -extract LSMinimumSystemVersion raw "$MNT/limusic.app/Contents/Info.plist")"
+          [ "$MIN_SYS" = "12.0" ] || { echo "::error::mounted DMG LSMinimumSystemVersion=$MIN_SYS != 12.0"; exit 1; }
+          echo "mounted DMG verified successfully (x86_64, LSMinimumSystemVersion=$MIN_SYS)"
 
       - name: Upload DMG artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: limusic-macos-intel-dmg
+          name: limusic-macos12-intel-dmg
           path: target/release/bundle/dmg/*.dmg
           if-no-files-found: error
           retention-days: 30
@@ -259,9 +333,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          TAG="v${VERSION}-intel"
+          TAG="v${VERSION}-intel-macos12"
           NOTES="$(printf '%s\n' \
-            "macOS Intel (x86_64) build of Limusic v${VERSION} from \`feat/macos-intel-dmg\`." \
+            "macOS 12+ Intel (x86_64) build of Limusic v${VERSION} from \`feat/macos-intel-dmg\`." \
+            "" \
+            "**相容性與驗證項目：**" \
+            "- Target: \`x86_64\` (macOS 12.0 Monterey 及以上 Intel Mac)" \
+            "- \`LSMinimumSystemVersion\`: \`12.0\`，且已驗證 bundle 內所有 Mach-O 執行檔與 IINA \`libmpv\` dylib 的 \`minos <= 12.0.0\`" \
             "" \
             "**安裝與首次開啟說明：**" \
             "- 本建置採 ad-hoc 簽章（未經 Apple Developer ID 公證）。" \
