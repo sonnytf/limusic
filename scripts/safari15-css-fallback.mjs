@@ -911,18 +911,27 @@ function main() {
 		r.definedRgbTokens.forEach((t) => allDefinedRgbTokens.add(t));
 	}
 
+const DISABLE_ENTER_EXIT_ANIM_RULE =
+	`${SUPPORTS_NOT_MIX_HEADER}{[data-slot="dialog-overlay"],[data-slot="dialog-content"],[data-slot="alert-dialog-overlay"],[data-slot="alert-dialog-content"],[data-slot="popover-content"],[data-slot="select-content"],[data-slot="tooltip-content"],[data-slot="dropdown-menu-content"],[data-slot="context-menu-content"]{animation:none!important}}`;
+
 	let totalBlocks = 0;
 	let totalRgbTokens = 0;
 	let totalOklchVars = 0;
 	let totalSupportsMix = 0;
 	let totalInlineMix = 0;
+	let totalAnimDisabled = 0;
 
 	for (const r of pass1Results) {
 		const r2 = injectSupportsNotBlocks(r.css, allDefinedRgbTokens);
 		const r3 = injectInlineColorMixFallbacks(r2.css, allDefinedRgbTokens);
-		verifyOutputCss(r.filePath, r3.css, allDefinedRgbTokens);
-		if (r3.css !== fs.readFileSync(r.filePath, 'utf8')) {
-			fs.writeFileSync(r.filePath, r3.css, 'utf8');
+		let finalCss = r3.css;
+		if (finalCss.includes('@keyframes enter')) {
+			finalCss += DISABLE_ENTER_EXIT_ANIM_RULE;
+			totalAnimDisabled++;
+		}
+		verifyOutputCss(r.filePath, finalCss, allDefinedRgbTokens);
+		if (finalCss !== fs.readFileSync(r.filePath, 'utf8')) {
+			fs.writeFileSync(r.filePath, finalCss, 'utf8');
 		}
 		totalBlocks += r.injectedBlocks;
 		totalRgbTokens += r.generatedRgbTokens;
@@ -937,7 +946,8 @@ function main() {
 			`${totalOklchVars} oklch vars -> sRGB, ` +
 			`${totalRgbTokens} --*-rgb tokens, ` +
 			`${totalSupportsMix} @supports color-mix mirrored, ` +
-			`${totalInlineMix} inline color-mix fallbacks injected`
+			`${totalInlineMix} inline color-mix fallbacks injected, ` +
+			`${totalAnimDisabled} enter/exit animation fallback(s)`
 	);
 }
 
