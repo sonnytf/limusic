@@ -1,26 +1,103 @@
-name: macOS 12+ Intel (x86_64) DMG Build
+name: macOS 12 Intel (x86_64) Auto-Release
 
 on:
-  push:
-    branches: [feat/macos-intel-dmg]
+  schedule:
+    - cron: '0 */6 * * *'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: '指定上游 release tag（留空則自動偵測最新正式版）'
+        required: false
+        type: string
+      force:
+        description: '即使已有對應 Release 仍強制重建'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
 
 concurrency:
-  group: macos-intel-build-${{ github.ref }}
+  group: macos-12-intel-build
   cancel-in-progress: false
 
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      upstream_tag: ${{ steps.resolve.outputs.upstream_tag }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+    steps:
+      - name: Check upstream latest stable release
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          INPUT_TAG="${{ inputs.tag }}"
+          FORCE="${{ inputs.force }}"
+
+          if [ -n "$INPUT_TAG" ]; then
+            UPSTREAM_TAG="$INPUT_TAG"
+            echo "Using manually specified tag: $UPSTREAM_TAG"
+          else
+            UPSTREAM_TAG="$(gh api repos/SimoHypers/limusic/releases/latest --jq .tag_name)"
+            [ -n "$UPSTREAM_TAG" ] && [ "$UPSTREAM_TAG" != "null" ] || {
+              echo "::error::failed to fetch SimoHypers/limusic latest release tag"
+              exit 1
+            }
+            if [[ "$UPSTREAM_TAG" == *-* ]]; then
+              echo "Skipping prerelease tag: $UPSTREAM_TAG"
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          RELEASE_TAG="${UPSTREAM_TAG}-macos-12-intel"
+          LEGACY_TAG="${UPSTREAM_TAG}-intel-macos12"
+
+          echo "upstream_tag=$UPSTREAM_TAG" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+
+          if [ "$FORCE" != "true" ]; then
+            if gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              echo "Release $RELEASE_TAG already exists in $GITHUB_REPOSITORY; skipping build."
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if gh release view "$LEGACY_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              echo "Legacy release $LEGACY_TAG already exists in $GITHUB_REPOSITORY; skipping build."
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          echo "New upstream stable release detected ($UPSTREAM_TAG) -> building $RELEASE_TAG"
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    # GitHub Actions retired macos-12 and macos-13; macos-15-intel is the only available Intel runner.
     runs-on: macos-15-intel
     timeout-minutes: 45
     env:
       MACOSX_DEPLOYMENT_TARGET: "12.0"
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Checkout upstream release source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          repository: SimoHypers/limusic
+          ref: ${{ needs.check.outputs.upstream_tag }}
+          persist-credentials: false
+
+      - name: Checkout fork Safari 15.6 CSS fallback script
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: .fork-tools
+          sparse-checkout: scripts/safari15-css-fallback.mjs
           persist-credentials: false
 
       - name: Read app version
@@ -29,7 +106,7 @@ jobs:
           VERSION="$(jq -r .version src-tauri/tauri.conf.json)"
           [ -n "$VERSION" ] && [ "$VERSION" != "null" ] || { echo "::error::failed to read version from src-tauri/tauri.conf.json"; exit 1; }
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "Building Limusic $VERSION for macOS 12+ Intel (x86_64)"
+          echo "Building Limusic $VERSION (${{ needs.check.outputs.upstream_tag }}) for macOS 12 Intel (x86_64)"
 
       - name: Bake in the player-cipher registry
         run: |
@@ -88,11 +165,11 @@ jobs:
       - name: Tauri CLI
         run: npm install -g "@tauri-apps/cli@2.11.5"
 
-      - name: Build the app bundle (minimumSystemVersion 12.0)
+      - name: Build the app bundle (minimumSystemVersion 12.0 + Safari 15.6 CSS fallback)
         run: |
           set -euo pipefail
           (cd ui && pnpm build)
-          node scripts/safari15-css-fallback.mjs ui/build
+          node .fork-tools/scripts/safari15-css-fallback.mjs ui/build
           tauri build --bundles app --config \
             '{"build":{"beforeBuildCommand":""},"bundle":{"createUpdaterArtifacts":false,"macOS":{"minimumSystemVersion":"12.0"}}}'
           [ -d "target/release/bundle/macos/limusic.app" ] \
@@ -326,7 +403,7 @@ jobs:
         run: |
           set -euo pipefail
           APP=target/release/bundle/macos/limusic.app
-          DMG="target/release/bundle/dmg/limusic_${VERSION}_x64_macos12.dmg"
+          DMG="target/release/bundle/dmg/limusic_${VERSION}_macos-12-intel.dmg"
           STAGE="$(mktemp -d)/Limusic"
           mkdir -p "$STAGE" "$(dirname "$DMG")"
           ditto "$APP" "$STAGE/limusic.app"
@@ -353,7 +430,7 @@ jobs:
       - name: Upload DMG artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: limusic-macos12-intel-dmg
+          name: limusic-macos-12-intel-dmg
           path: target/release/bundle/dmg/*.dmg
           if-no-files-found: error
           retention-days: 30
@@ -363,14 +440,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          TAG="v${VERSION}-intel-macos12"
+          UPSTREAM_TAG="${{ needs.check.outputs.upstream_tag }}"
+          TAG="${{ needs.check.outputs.release_tag }}"
           NOTES="$(printf '%s\n' \
-            "macOS 12+ Intel (x86_64) build of Limusic v${VERSION} from \`feat/macos-intel-dmg\`." \
+            "macOS 12+ Intel (x86_64) automated build of Limusic ${UPSTREAM_TAG} (version \`${VERSION}\`)." \
             "" \
-            "**相容性與驗證項目：**" \
+            "- Upstream release: https://github.com/SimoHypers/limusic/releases/tag/${UPSTREAM_TAG}" \
             "- Target: \`x86_64\` (macOS 12.0 Monterey 及以上 Intel Mac)" \
-            "- \`LSMinimumSystemVersion\`: \`12.0\`，改用 IINA 1.4.0 x86_64 dylibs（macOS 10.15/11.1 SDK、\`minos <= 10.15\`，不含 \`/usr/lib/libhvf.dylib\`）" \
-            "- 內建編譯期 macOS 12 WKWebView（Safari 15.6）CSS 降級層：自動將 \`color-mix()\`、\`oklch(... var(--hue))\`、\`oklab()\` 與 \`in oklab\` 漸層補齊為標準 sRGB \`rgb()/rgba()\`（透過 \`@supports not (color:color-mix(in lab, red, red))\` 隔離，不影響 macOS 13.3+）" \
+            "- \`LSMinimumSystemVersion\`: \`12.0\`，採用 IINA 1.4.0 x86_64 dylibs（macOS 10.15/11.1 SDK、\`minos <= 10.15\`，不含 \`/usr/lib/libhvf.dylib\`）" \
+            "- 內建編譯期 macOS 12 WKWebView（Safari 15.6）CSS 降級層（\`color-mix()\`、\`oklch(... var(--hue))\`、\`oklab()\`、\`in oklab\` 漸層與彈窗動畫停用）" \
             "" \
             "**安裝與首次開啟說明：**" \
             "- 本建置採 ad-hoc 簽章（未經 Apple Developer ID 公證）。" \
@@ -382,5 +460,5 @@ jobs:
             gh release upload "$TAG" "$DMG" --clobber -R "$GITHUB_REPOSITORY"
             gh release edit "$TAG" --notes "$NOTES" -R "$GITHUB_REPOSITORY"
           else
-            gh release create "$TAG" "$DMG" --title "$TAG" --notes "$NOTES" -R "$GITHUB_REPOSITORY"
+            gh release create "$TAG" "$DMG" --target "${{ github.sha }}" --title "$TAG" --notes "$NOTES" -R "$GITHUB_REPOSITORY"
           fi
