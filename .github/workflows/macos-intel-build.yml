@@ -1,0 +1,277 @@
+name: macOS Intel (x86_64) DMG Build
+
+on:
+  push:
+    branches: [feat/macos-intel-dmg]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: macos-intel-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Read app version
+        run: |
+          set -euo pipefail
+          VERSION="$(jq -r .version src-tauri/tauri.conf.json)"
+          [ -n "$VERSION" ] && [ "$VERSION" != "null" ] || { echo "::error::failed to read version from src-tauri/tauri.conf.json"; exit 1; }
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "Building Limusic $VERSION for macOS Intel (x86_64)"
+
+      - name: Bake in the player-cipher registry
+        run: |
+          FARADAY=https://raw.githubusercontent.com/MetrolistGroup/faraday/master/registry/player_configs.json
+          ZEMER=https://raw.githubusercontent.com/ZemerTeam/zemer-cipher/master/library/src/main/assets/player_configs.json
+          tmp="$(mktemp)"
+          for url in "$FARADAY" "$ZEMER"; do
+            if curl -fsSL --max-time 30 "$url" -o "$tmp" \
+               && jq -e '(.players | objects | length) > 0' "$tmp" >/dev/null 2>&1; then
+              cp "$tmp" src-tauri/cipher_configs.json
+              echo "bundled $(jq '.players | length' "$tmp") player configs from $url"
+              exit 0
+            fi
+            echo "::warning::player-cipher registry unusable: $url"
+          done
+          echo "::warning::no player-cipher registry reachable, shipping the empty table; clients will fetch it at runtime"
+
+      - name: Install libmpv + dylibbundler
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_ENV_HINTS: "1"
+        run: |
+          set -euo pipefail
+          uname -m
+          brew install mpv dylibbundler
+          PREFIX="$(brew --prefix)"
+          if [ ! -f "$PREFIX/lib/libmpv.2.dylib" ]; then
+            echo "::error::brew's mpv did not install libmpv.2.dylib into $PREFIX/lib"
+            ls "$PREFIX/lib" | grep -i mpv || true
+            exit 1
+          fi
+          echo "LIBRARY_PATH=$PREFIX/lib" >> "$GITHUB_ENV"
+          echo "BREW_PREFIX=$PREFIX" >> "$GITHUB_ENV"
+          echo "BREW_PREFIX=$PREFIX"
+          echo "libmpv: $(cd "$PREFIX/lib" && ls -l libmpv*.dylib | head -3)"
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+
+      - name: Frontend deps
+        run: cd ui && pnpm install --frozen-lockfile
+
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: . -> target
+          cache-on-failure: true
+
+      - name: Tauri CLI
+        run: npm install -g "@tauri-apps/cli@2.11.5"
+
+      - name: Build the app bundle
+        run: |
+          set -euo pipefail
+          (cd ui && pnpm build)
+          tauri build --bundles app --config \
+            '{"build":{"beforeBuildCommand":""},"bundle":{"createUpdaterArtifacts":false}}'
+          [ -d "target/release/bundle/macos/limusic.app" ] \
+            || { echo "::error::no .app at target/release/bundle/macos/limusic.app"; find target/release/bundle -maxdepth 2; exit 1; }
+
+      - name: Bundle libmpv and its dependency graph
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          APP=target/release/bundle/macos/limusic.app
+          BIN="$APP/Contents/MacOS/$(plutil -extract CFBundleExecutable raw "$APP/Contents/Info.plist")"
+          [ -x "$BIN" ] || { echo "::error::no executable at $BIN"; ls -l "$APP/Contents/MacOS"; exit 1; }
+          echo "EXECUTABLE=$(basename "$BIN")" >> "$GITHUB_ENV"
+          dylibbundler -cd -of -b \
+            -x "$BIN" \
+            -d "$APP/Contents/Frameworks" \
+            -p "@executable_path/../Frameworks" \
+            -s "$BREW_PREFIX/lib" < /dev/null
+          echo "bundled $(ls "$APP/Contents/Frameworks" | wc -l | tr -d ' ') libraries"
+
+      - name: Drop duplicate LC_RPATH entries
+        run: |
+          set -euo pipefail
+          APP=target/release/bundle/macos/limusic.app
+          find "$APP" -type f -print0 | while IFS= read -r -d '' f; do
+            otool -l "$f" 2>/dev/null \
+              | awk '/LC_RPATH/{g=1} g&&/^[[:space:]]*path /{sub(/^[[:space:]]*path /, ""); sub(/ \(offset [0-9]+\)$/, ""); print; g=0}' \
+              | sort | uniq -c | while read -r n rp; do
+                  [ "$n" -gt 1 ] || continue
+                  echo "${f#$APP/}: dropping $((n - 1)) duplicate rpath(s) $rp"
+                  i=1
+                  while [ "$i" -lt "$n" ]; do
+                    install_name_tool -delete_rpath "$rp" "$f"
+                    i=$((i + 1))
+                  done
+                done
+          done
+          echo "rpath tables deduplicated"
+
+      - name: Re-sign the bundle
+        run: |
+          set -euo pipefail
+          APP=target/release/bundle/macos/limusic.app
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+
+      - name: Verify x86_64 architecture, rpaths, and dylib completeness
+        run: |
+          set -euo pipefail
+          APP=target/release/bundle/macos/limusic.app
+          BIN="$APP/Contents/MacOS/$EXECUTABLE"
+
+          echo "--- Checking x86_64 architecture ---"
+          ARCH_FAIL=""
+          for f in "$BIN" "$APP"/Contents/Frameworks/*.dylib; do
+            [ -e "$f" ] || continue
+            ARCHS="$(lipo -archs "$f" 2>/dev/null || true)"
+            case " $ARCHS " in
+              *" x86_64 "*) ;;
+              *) ARCH_FAIL="$ARCH_FAIL
+          ${f#$APP/}: archs='$ARCHS' (missing x86_64)" ;;
+            esac
+          done
+          if [ -n "$ARCH_FAIL" ]; then
+            echo "::error::non-x86_64 Mach-O files detected:$ARCH_FAIL"
+            exit 1
+          fi
+          echo "verified x86_64 architecture for executable and all bundled dylibs"
+
+          echo "--- Checking no duplicate LC_RPATH ---"
+          DUPES="$(find "$APP" -type f -print0 | while IFS= read -r -d '' f; do
+            otool -l "$f" 2>/dev/null \
+              | awk '/LC_RPATH/{g=1} g&&/^[[:space:]]*path /{sub(/^[[:space:]]*path /, ""); sub(/ \(offset [0-9]+\)$/, ""); print; g=0}' \
+              | sort | uniq -d | sed "s|^|${f#$APP/} <- |" \
+              || echo "${f#$APP/} <- COULD NOT INSPECT, otool failed"
+          done)"
+          if [ -n "$DUPES" ]; then
+            echo "::error::duplicate LC_RPATH detected:"
+            echo "$DUPES"
+            exit 1
+          fi
+          echo "every rpath table is free of duplicates"
+
+          echo "--- Checking no Homebrew/local absolute paths remain ---"
+          LEAKS="$(find "$APP" -type f -print0 | while IFS= read -r -d '' f; do
+            otool -L "$f" 2>/dev/null | tail -n +2 \
+              | grep -E '^[[:space:]]+/(opt/homebrew|usr/local)/' \
+              | sed "s|^|${f#$APP/} <- |" || true
+          done)"
+          if [ -n "$LEAKS" ]; then
+            echo "::error::the bundle still links libraries from Homebrew/local:"
+            echo "$LEAKS"
+            exit 1
+          fi
+          echo "no Homebrew/local absolute links remain"
+
+          echo "--- Checking all @executable_path / @loader_path / @rpath dylibs exist ---"
+          MISSING=""
+          while IFS= read -r -d '' f; do
+            file "$f" | grep -q "Mach-O" || continue
+            F_DIR="$(dirname "$f")"
+            while IFS= read -r dep; do
+              [ -n "$dep" ] || continue
+              case "$dep" in
+                @executable_path/../Frameworks/*)
+                  TARGET="$APP/Contents/Frameworks/${dep#@executable_path/../Frameworks/}"
+                  [ -e "$TARGET" ] || MISSING="$MISSING
+          ${f#$APP/} -> $dep (missing $TARGET)"
+                  ;;
+                @loader_path/*)
+                  TARGET="$F_DIR/${dep#@loader_path/}"
+                  [ -e "$TARGET" ] || MISSING="$MISSING
+          ${f#$APP/} -> $dep (missing $TARGET)"
+                  ;;
+                @rpath/*)
+                  TARGET="$APP/Contents/Frameworks/${dep#@rpath/}"
+                  [ -e "$TARGET" ] || MISSING="$MISSING
+          ${f#$APP/} -> $dep (missing $TARGET)"
+                  ;;
+              esac
+            done < <(otool -L "$f" 2>/dev/null | tail -n +2 | sed -E 's/^[[:space:]]+([^[:space:]].*) \(compatibility version .*$/\1/')
+          done < <(find "$APP" -type f -print0)
+          if [ -n "$MISSING" ]; then
+            echo "::error::missing bundled dylib dependencies:$MISSING"
+            exit 1
+          fi
+          echo "all bundled dylib dependencies resolve on disk"
+
+      - name: Build the DMG
+        run: |
+          set -euo pipefail
+          APP=target/release/bundle/macos/limusic.app
+          DMG="target/release/bundle/dmg/limusic_${VERSION}_x64.dmg"
+          STAGE="$(mktemp -d)/Limusic"
+          mkdir -p "$STAGE" "$(dirname "$DMG")"
+          ditto "$APP" "$STAGE/limusic.app"
+          ln -s /Applications "$STAGE/Applications"
+          hdiutil create -volname "Limusic" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
+          echo "DMG=$DMG" >> "$GITHUB_ENV"
+          echo "dmg: $(du -h "$DMG" | cut -f1)"
+
+      - name: Verify mounted DMG bundle
+        run: |
+          set -euo pipefail
+          MNT=/tmp/dmg-verify
+          rm -rf "$MNT"
+          mkdir -p "$MNT"
+          hdiutil attach "$DMG" -nobrowse -readonly -mountpoint "$MNT"
+          trap 'hdiutil detach "$MNT" || true' EXIT
+          codesign --verify --deep --strict --verbose=2 "$MNT/limusic.app"
+          test -x "$MNT/limusic.app/Contents/MacOS/$EXECUTABLE"
+          lipo -archs "$MNT/limusic.app/Contents/MacOS/$EXECUTABLE" | grep -qw x86_64
+          echo "mounted DMG verified successfully"
+
+      - name: Upload DMG artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: limusic-macos-intel-dmg
+          path: target/release/bundle/dmg/*.dmg
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="v${VERSION}-intel"
+          NOTES="$(printf '%s\n' \
+            "macOS Intel (x86_64) build of Limusic v${VERSION} from \`feat/macos-intel-dmg\`." \
+            "" \
+            "**安裝與首次開啟說明：**" \
+            "- 本建置採 ad-hoc 簽章（未經 Apple Developer ID 公證）。" \
+            "- 將 \`limusic.app\` 拖曳至 \`/Applications\` 後，若首次開啟時 macOS Gatekeeper 顯示「已損毀」或無法驗證開發者，請執行以下指令解除隔離屬性即可正常開啟：" \
+            '```bash' \
+            'xattr -cr /Applications/limusic.app' \
+            '```')"
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DMG" --clobber -R "$GITHUB_REPOSITORY"
+            gh release edit "$TAG" --notes "$NOTES" -R "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" "$DMG" --title "$TAG" --notes "$NOTES" -R "$GITHUB_REPOSITORY"
+          fi
